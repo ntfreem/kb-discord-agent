@@ -1,8 +1,9 @@
 # Connecting the Discord Draft Agent to BridgeBot
 
 BridgeBot (discord-pro) is the controller. It already receives every Discord message in `on_message`.
-For messages in watched channels it hands the conversation to this agent in the background, and posts
-what comes back to a private staff channel. The agent never logs in to Discord.
+For messages in watched channels it hands the conversation to this agent in the background, stores
+what comes back, and staff review it on BridgeBot's **Discord Drafts** page, like Zendesk tickets.
+The agent never logs in to Discord, and nothing is posted until a reviewer posts it.
 
 ```
 Discord ──▶ BridgeBot on_message ──(conversation, X-Access-Key)──▶ Draft Agent /api/draft
@@ -12,7 +13,8 @@ Discord ──▶ BridgeBot on_message ──(conversation, X-Access-Key)──�
                  │                                                   │  drafts + checks claims (Claude)
                  ◀───────────── draft | Needs agent review | skipped ─┘
                  │
-                 └──▶ staff review channel (BridgeBot posts it; staff copy, edit or ignore)
+                 └──▶ discord_drafts (BridgeBot Mongo) ──▶ Discord Drafts page
+                        staff edit, then Post (BridgeBot replies to the member's message), Regenerate or Dismiss
 ```
 
 BridgeBot's normal reply path is unchanged and never waits on the agent.
@@ -57,61 +59,77 @@ DISCORD_DRAFT_AGENT_ACCESS_KEY=<same value as the agent's DRAFT_AGENT_ACCESS_KEY
 ```
 
 **c. Workspace settings.** Add these optional fields to `DiscordConfigUpdate` in `server.py`. They are
-stored in `discord_config` like the other Discord settings:
+stored in `discord_config` like the other Discord settings. The Discord Channel page has a **Draft Agent**
+switch for `draft_agent_enabled`.
 
 ```python
     draft_agent_enabled: Optional[bool] = None           # off unless true
-    draft_agent_review_channel_id: Optional[str] = None  # private staff channel for drafts
-    draft_agent_channel_ids: Optional[List[str]] = None  # watched channels; empty = monitored_channel_ids
+    draft_agent_channel_ids: Optional[List[str]] = None  # watched channels; empty = monitored_channel_ids (or all)
     draft_agent_model: Optional[str] = None              # optional model override
 ```
 
-**d. Hook `on_message`.** Near the other imports in `server.py`:
+**d. Hook `on_message`.** Next to `_handoff_channels`:
 
 ```python
-import discord_draft_agent_connection as draftagent
 _draft_dispatcher = draftagent.DraftDispatcher()
+_draft_store = draftagent.DraftStore(db[draftagent.DRAFTS_COLLECTION])
 ```
 
-In `on_message`, put this right before the human-takeover block (`if is_staff and not is_dm:`), after
-`is_staff` has been worked out. BridgeBot's own REST role check stays the source of truth: the
-trigger's author is never staff here. Staff replies earlier in the history are recognised by
-`staff_role_name`, using the same normalisation as BridgeBot.
+In `on_message`, right before the human-takeover block (`if is_staff and not is_dm:`):
 
 ```python
             if draftagent.should_draft(message, live_cfg, is_staff):
-                async def _post_review(channel_id: str, chunks: list[str]):
-                    ch = _shared_discord_client.get_channel(int(channel_id)) \
-                        or await _shared_discord_client.fetch_channel(int(channel_id))
-                    for chunk in chunks:
-                        await ch.send(chunk)
-                _draft_dispatcher.submit(message, instance_id, live_cfg, _post_review)
+                async def _save_draft(result, trigger, _instance_id=instance_id):
+                    await _draft_store.save(_instance_id, result,
+                                            guild_id=str(trigger.guild.id) if trigger.guild else None,
+                                            jump_url=getattr(trigger, "jump_url", "") or "")
+                _draft_dispatcher.submit(message, instance_id, live_cfg, _save_draft)
+            elif is_staff and not is_dm and live_cfg.get(draftagent.ENABLED_FIELD):
+                await _draft_store.note_staff_reply(instance_id, channel_id)  # flags pending drafts there
 ```
 
-`should_draft` is true only when the agent is configured, the workspace enabled it, a review channel
-is set, and the message is a non-bot, non-staff guild message in a watched channel or one of its
-threads. `submit` returns at once and runs one draft per trigger message.
+`should_draft` is true only when the agent is configured, the workspace enabled it, and the message is
+a non-bot, non-staff guild message in a watched channel or one of its threads. `submit` returns at once.
+It waits `DISCORD_DRAFT_DEBOUNCE_SECONDS` (20) after a member's last message, so a burst of messages
+gives one draft. `save` stores drafts and "Needs agent review" (skips aren't stored) and dismisses that
+member's older pending draft in the channel as superseded.
 
-**e. (Optional) health on the admin page.** Next to the ticket agent's health check, call
-`await draftagent.health()`.
+**e. Review endpoints** (all instance-scoped, like the Zendesk ones):
+
+| Endpoint | What it does |
+|---|---|
+| `GET /api/discord/drafts?state=pending\|posted\|dismissed` | List, with counts and whether drafting is on |
+| `GET /api/discord/drafts/{id}` | Conversation, AI summary, KB and live sources, claims, draft reply |
+| `POST /api/discord/drafts/{id}/post` `{text}` | Claims the draft atomically, replies to the member's message as BridgeBot, records who posted |
+| `POST /api/discord/drafts/{id}/regenerate` | Re-reads the conversation from Discord and runs the agent again |
+| `POST /api/discord/drafts/{id}/dismiss` `{reason?}` / `.../restore` | Dismiss without posting, or bring back to Pending |
+| `GET /api/discord/draft-agent/health` | The agent's health and warnings |
+
+A failed post (bot offline, missing permission) returns the draft to Pending. A posted reply is also
+saved under Conversations, with `source: discord_draft` and the reviewer.
+
+**f. Frontend.** The `pages/DiscordDrafts.js` page (route `/admin/discord-drafts`, menu entry "Discord
+Drafts") has Pending, Posted and Dismissed tabs on the left, and the selected draft on the right: the
+conversation, AI summary, sources, and an editable reply with Post, Regenerate and Dismiss.
 
 ### Bot replies and drafts in the same channel
 
-If BridgeBot also answers automatically in a watched channel, both happen: the bot replies, and
-staff get a draft. To use drafts only, either watch channels the bot doesn't reply in
+If BridgeBot also answers automatically in a watched channel, both happen: the bot replies, and a
+draft waits for review. To use drafts only, watch channels the bot doesn't reply in
 (`draft_agent_channel_ids`), or set the bot to `mention_only` or `passive_mode` there.
 
 ## 4. What BridgeBot gets back
 
 `POST /api/draft` returns `status` (`draft` | `needs_review` | `skipped`), the `draft` (reply, claims
 with K#/L# sources, reason), the `analysis` and evidence, `usage` (input/output tokens across both
-Claude calls) and `run_id`. `review_view()` and `format_review()` turn that into staff-channel
-messages. `skipped` posts nothing: staff already answered, or there is nothing useful to add.
+Claude calls) and `run_id`. `DraftStore` keeps what review needs (the agent keeps the full run by
+`run_id`). `skipped` stores nothing: staff already answered, or there is nothing useful to add.
 
 Errors raise `DraftAgentError` with a message fit for staff (not configured, unreachable, timeout,
-wrong access key). The dispatcher logs these and never touches the user-facing channel.
+wrong access key). The dispatcher logs these and never touches the Discord channel.
 
 ## Tests
 
 `backend/tests/test_unit_integration_client.py` covers this client with fake discord.py objects:
-staff role matching, which messages are drafted, payload shape, errors, the review format, and the dispatcher.
+staff role matching, which messages are drafted, payload shape, errors, the debounced dispatcher, and
+the review store (save, supersede, one-time post claim, dismiss and restore, staff-reply flag, regenerate).

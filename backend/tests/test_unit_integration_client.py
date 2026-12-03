@@ -8,7 +8,7 @@ import pytest
 
 import discord_draft_agent_connection as dc
 
-CFG = {dc.ENABLED_FIELD: True, dc.REVIEW_CHANNEL_FIELD: "999", "monitored_channel_ids": ["10"], "staff_role_name": "Support Team"}
+CFG = {dc.ENABLED_FIELD: True, "monitored_channel_ids": ["10"], "staff_role_name": "Support Team"}
 
 
 class FakeChannel:
@@ -48,7 +48,7 @@ def test_should_draft_rules():
     assert not dc.should_draft(msg(1, "help?", ch), CFG, is_staff=True)
     assert not dc.should_draft(msg(1, "help?", ch, bot=True), CFG, is_staff=False)
     assert not dc.should_draft(msg(1, "help?", ch), {**CFG, dc.ENABLED_FIELD: False}, is_staff=False)
-    assert not dc.should_draft(msg(1, "help?", ch), {**CFG, dc.REVIEW_CHANNEL_FIELD: ""}, is_staff=False)
+    assert dc.should_draft(msg(1, "help?", other), {**CFG, "monitored_channel_ids": []}, is_staff=False)  # none listed = all
 
 
 def test_build_payload_order_staff_and_thread():
@@ -111,43 +111,114 @@ def test_review_view_and_format():
     assert dc.usage(RESULT) == (3, 4)
 
 
-def test_dispatcher_posts_review_and_dedupes(monkeypatch):
-    posted, calls = [], []
-
+def _fake_agent(monkeypatch, result=RESULT, calls=None):
     async def fake_draft(payload, model=None, client=None):
-        calls.append(payload)
-        await asyncio.sleep(0)
-        return RESULT
-
+        if calls is not None:
+            calls.append(payload)
+        return result
     monkeypatch.setattr(dc, "draft", fake_draft)
 
-    async def post(channel_id, messages):
-        posted.append((channel_id, messages))
+
+def test_dispatcher_debounces_a_burst(monkeypatch):
+    calls, results = [], []
+    _fake_agent(monkeypatch, calls=calls)
+
+    async def on_result(result, trigger):
+        results.append(trigger.id)
 
     async def go():
         ch = FakeChannel(10)
-        trig = msg(3, "where are my tokens", ch)
-        d = dc.DraftDispatcher()
-        t1 = d.submit(trig, "inst", CFG, post)
-        assert d.submit(trig, "inst", CFG, post) is None  # same trigger already running
-        await t1
+        d = dc.DraftDispatcher(debounce=0.05)
+        first = d.submit(msg(3, "hi", ch), "inst", CFG, on_result)
+        d.submit(msg(4, "my tokens are missing", ch), "inst", CFG, on_result)
+        other = d.submit(msg(5, "unrelated", ch, author_id=2), "inst", CFG, on_result)  # another member
+        await asyncio.sleep(0.2)
+        assert first.cancelled() or first.done()
+        await other
 
     asyncio.run(go())
-    assert len(calls) == 1 and posted and posted[0][0] == "999"
+    assert sorted(results) == [4, 5] and len(calls) == 2
 
 
-def test_dispatcher_skipped_posts_nothing(monkeypatch):
-    async def fake_draft(payload, model=None, client=None):
-        return {**RESULT, "status": "skipped", "draft": {"reason": "staff answered"}}
+def test_dispatcher_swallows_agent_errors(monkeypatch):
+    async def failing(payload, model=None, client=None):
+        raise dc.DraftAgentError("down")
+    monkeypatch.setattr(dc, "draft", failing)
+    seen = []
 
-    monkeypatch.setattr(dc, "draft", fake_draft)
-    posted = []
-
-    async def post(channel_id, messages):
-        posted.append(messages)
+    async def on_result(result, trigger):
+        seen.append(result)
 
     async def go():
-        await dc.DraftDispatcher().submit(msg(3, "thanks", FakeChannel(10)), "inst", CFG, post)
+        await dc.DraftDispatcher(debounce=0).submit(msg(3, "help", FakeChannel(10)), "inst", CFG, on_result)
 
     asyncio.run(go())
-    assert posted == []
+    assert seen == []
+
+
+# ---------- review store ----------
+
+mongomock_motor = pytest.importorskip("mongomock_motor")
+
+
+def _result(trigger_id, author_id="7", status="draft", reply="Hi there"):
+    return {**RESULT, "status": status, "channel": {"id": "10", "name": "support", "guild_id": "5"},
+            "trigger": {"id": trigger_id, "author_id": author_id, "author_name": "Mira", "content": "where are my tokens",
+                        "created_at": "2026-12-01T10:00:00Z"},
+            "conversation": {"included": [{"id": trigger_id, "ref": "m1", "author_name": "Mira", "role": "user",
+                                           "content": "where are my tokens", "is_trigger": True}], "excluded": [{}, {}]},
+            "draft": {"status": status, "reply": reply if status == "draft" else "Needs agent review", "reason": "r", "claims": []}}
+
+
+def _store():
+    return dc.DraftStore(mongomock_motor.AsyncMongoMockClient()["bb"][dc.DRAFTS_COLLECTION])
+
+
+def test_store_save_list_and_supersede():
+    async def go():
+        st = _store()
+        assert await st.save("inst", {**_result("1"), "status": "skipped"}) is None
+        a = await st.save("inst", _result("1"), jump_url="https://discord.com/channels/5/10/1")
+        assert a["state"] == "pending" and a["draft_reply"] == "Hi there" and a["excluded_count"] == 2
+        assert a["kb_sources"][0]["title"] == "Claiming NIGHT" and [l["ref"] for l in a["live_sources"]] == ["L1"]
+        await st.save("inst", _result("2", author_id="8", status="needs_review"))  # another member
+        await st.save("inst", _result("3"))  # same member, newer message
+        pending = await st.list("inst", "pending")
+        assert {d["id"] for d in pending} == {"inst:3", "inst:2"}
+        old = await st.get("inst", "inst:1")
+        assert old["state"] == "dismissed" and old["dismiss_reason"] == dc.SUPERSEDED
+        assert (await st.get("inst", "inst:2"))["draft_reply"] == ""  # Needs agent review has no reply
+        assert await st.counts("inst") == {"pending": 2, "posted": 0, "dismissed": 1}
+        assert await st.list("other", "pending") == []
+    asyncio.run(go())
+
+
+def test_store_post_flow_is_claimed_once():
+    async def go():
+        st = _store()
+        await st.save("inst", _result("1"))
+        assert await st.claim_for_post("inst", "inst:1", "ana") is not None
+        assert await st.claim_for_post("inst", "inst:1", "bo") is None  # already being posted
+        await st.release("inst", "inst:1")
+        assert await st.claim_for_post("inst", "inst:1", "bo") is not None
+        done = await st.mark_posted("inst", "inst:1", "bo", "Hi there, edited", "555")
+        assert done["state"] == "posted" and done["edited"] is True and done["posted_message_id"] == "555"
+        assert await st.dismiss("inst", "inst:1", "bo") and (await st.get("inst", "inst:1"))["state"] == "posted"
+    asyncio.run(go())
+
+
+def test_store_dismiss_restore_staff_reply_and_regenerate():
+    async def go():
+        st = _store()
+        await st.save("inst", _result("1"))
+        await st.note_staff_reply("inst", "10")
+        assert (await st.get("inst", "inst:1"))["staff_replied_at"]
+        d = await st.dismiss("inst", "inst:1", "ana", "answered in voice")
+        assert d["state"] == "dismissed" and d["dismissed_by"] == "ana"
+        assert (await st.restore("inst", "inst:1"))["state"] == "pending"
+        r = await st.replace_result("inst", "inst:1", _result("1", reply="Better reply"))
+        assert r["draft_reply"] == "Better reply" and r["regenerate_note"] == ""
+        r = await st.replace_result("inst", "inst:1", {"status": "skipped", "draft": {"reason": "staff answered"}})
+        assert r["draft_reply"] == "Better reply" and "staff answered" in r["regenerate_note"]
+        assert dc.detail_view(r)["id"] == "inst:1"
+    asyncio.run(go())
