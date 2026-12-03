@@ -67,7 +67,14 @@ async def lookup(kind: str, value: str, intent: str, question: str, session: str
             out.update(_mock(kind, value, intent), ok=True)
         else:
             async with httpx.AsyncClient(timeout=gridscan_timeout()) as client:
-                r = await client.post(f"{gridscan_url()}/api/chat", json={"message": message, "session_id": session}, headers=_headers())
+                try:
+                    r = await client.post(f"{gridscan_url()}/api/chat", json={"message": message, "session_id": session}, headers=_headers())
+                finally:
+                    # Each lookup has its own session; GridScan keeps sessions in memory until deleted.
+                    try:
+                        await client.delete(f"{gridscan_url()}/api/sessions/{session}", headers=_headers(), timeout=5)
+                    except Exception:
+                        pass
             if r.status_code != 200:
                 out["error"] = f"HTTP {r.status_code}: {r.text[:200]}"
             else:
