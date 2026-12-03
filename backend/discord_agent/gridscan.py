@@ -7,15 +7,18 @@ import time
 
 import httpx
 
-from .config import gridscan_token, gridscan_url
+from .config import gridscan_timeout, gridscan_token, gridscan_url
 
-TIMEOUT = 150.0
 INTENTS = {
     "payment_address": ["address_balance", "address_transactions", "token_receipts"],
     "stake_address": ["stake_rewards", "stake_delegation", "address_balance"],
     "tx_hash": ["tx_status", "tx_details"],
     "block_hash": ["block_details"],
 }
+
+
+def _headers() -> dict:
+    return {"Authorization": f"Bearer {gridscan_token()}"} if gridscan_token() else {}
 
 
 def mode() -> str:
@@ -63,9 +66,8 @@ async def lookup(kind: str, value: str, intent: str, question: str, session: str
         if mode() == "mock":
             out.update(_mock(kind, value, intent), ok=True)
         else:
-            headers = {"Authorization": f"Bearer {gridscan_token()}"} if gridscan_token() else {}
-            async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-                r = await client.post(f"{gridscan_url()}/api/chat", json={"message": message, "session_id": session}, headers=headers)
+            async with httpx.AsyncClient(timeout=gridscan_timeout()) as client:
+                r = await client.post(f"{gridscan_url()}/api/chat", json={"message": message, "session_id": session}, headers=_headers())
             if r.status_code != 200:
                 out["error"] = f"HTTP {r.status_code}: {r.text[:200]}"
             else:
@@ -82,7 +84,7 @@ async def health() -> dict:
         return {"mode": "mock", "ok": True, "detail": "MOCK GridScan agent"}
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            r = await client.get(f"{gridscan_url()}/api/health")
+            r = await client.get(f"{gridscan_url()}/api/health", headers=_headers())
         return {"mode": "live", "ok": r.status_code == 200, "detail": f"HTTP {r.status_code}"}
     except Exception as e:
         return {"mode": "live", "ok": False, "detail": type(e).__name__}

@@ -3,7 +3,10 @@ import os
 import pytest
 import requests
 
-BASE_URL = os.environ.get("REACT_APP_BACKEND_URL").rstrip("/")
+# End-to-end against a running server with real Claude calls; offline tests are in test_unit_*.py.
+if not os.environ.get("REACT_APP_BACKEND_URL"):
+    pytest.skip("REACT_APP_BACKEND_URL not set: end-to-end tests need a running server", allow_module_level=True)
+BASE_URL = os.environ["REACT_APP_BACKEND_URL"].rstrip("/")
 T = 180
 
 
@@ -11,6 +14,8 @@ T = 180
 def s():
     x = requests.Session()
     x.headers.update({"Content-Type": "application/json"})
+    if os.environ.get("DRAFT_AGENT_ACCESS_KEY"):
+        x.headers["X-Access-Key"] = os.environ["DRAFT_AGENT_ACCESS_KEY"]
     return x
 
 

@@ -1,8 +1,9 @@
 """The pipeline: conversation → reading → evidence (KB + live) → draft | Needs agent review | skipped."""
+import asyncio
 import time
 
 from . import gridscan, identifiers as idents
-from .config import DEFAULT_MODEL, MAX_LOOKUPS, NEEDS_REVIEW
+from .config import MAX_LOOKUPS, NEEDS_REVIEW, default_model
 from .conversation import segment, transcript
 from .kb import get_kb
 from .llm import ask_json
@@ -13,8 +14,11 @@ def _validate_lookups(requested: list, found: list[dict]) -> tuple[list, list]:
     """Code decides which model-requested lookups may run."""
     by_value = {i["value"]: i for i in found}
     ok, rejected = [], []
-    for req in requested or []:
-        value = (req.get("value") or "").strip()
+    for req in requested if isinstance(requested, list) else []:
+        if not isinstance(req, dict):
+            rejected.append({"value": str(req)[:120], "reason": "malformed lookup request"})
+            continue
+        value = str(req.get("value") or "").strip()
         ident = by_value.get(value) or by_value.get(value.lower())
         intent = req.get("intent") or ""
         if not ident:
@@ -33,7 +37,10 @@ def _validate_lookups(requested: list, found: list[dict]) -> tuple[list, list]:
 
 def _check_draft(draft: dict, kb_refs: set, live_refs: set) -> dict:
     claims = []
-    for c in draft.get("claims") or []:
+    raw_claims = draft.get("claims")
+    for c in raw_claims if isinstance(raw_claims, list) else []:
+        if not isinstance(c, dict):
+            continue
         claims.append({"claim": c.get("claim", ""), "kb": [r for r in c.get("kb") or [] if r in kb_refs],
                        "live": [r for r in c.get("live") or [] if r in live_refs]})
     status = draft.get("status")
@@ -45,9 +52,15 @@ def _check_draft(draft: dict, kb_refs: set, live_refs: set) -> dict:
             "claims": claims, "reason": reason}
 
 
+def _usage(prompts: dict) -> dict:
+    """Token totals across the run's Claude calls, for BridgeBot's usage accounting."""
+    u = [p.get("usage") or {} for p in prompts.values()]
+    return {"input_tokens": sum(x.get("input_tokens", 0) for x in u), "output_tokens": sum(x.get("output_tokens", 0) for x in u)}
+
+
 async def run(payload: dict) -> dict:
     t0 = time.monotonic()
-    model = payload.get("model") or DEFAULT_MODEL
+    model = payload.get("model") or default_model()
     timings, prompts = {}, {}
     conv = segment(payload.get("messages") or [], str(payload.get("trigger_message_id")))
     included = conv["included"]
@@ -67,6 +80,7 @@ async def run(payload: dict) -> dict:
         result["draft"] = {"status": "skipped", "reply": "", "claims": [],
                            "reason": analysis.get("skip_reason") or "Staff already answered or nothing useful to add."}
         result["status"] = "skipped"
+        result["usage"] = _usage(prompts)
         timings["total"] = int((time.monotonic() - t0) * 1000)
         return result
 
@@ -83,10 +97,11 @@ async def run(payload: dict) -> dict:
 
     t2 = time.monotonic()
     allowed, rejected = _validate_lookups(analysis.get("lookups"), found)
-    session = f"bridgebot:{result['instance_id']}:discord-draft:{payload.get('channel_id')}"
-    lookups = []
-    for i, req in enumerate(allowed, 1):
-        lookups.append({"ref": f"L{i}", **await gridscan.lookup(req["kind"], req["value"], req["intent"], req["question"], session)})
+    # Lookups run in parallel, each in its own GridScan session, so no two lookups (or two users) share chat history.
+    session = f"bridgebot:{result['instance_id']}:discord-draft:{payload.get('channel_id')}:{trigger['id']}"
+    answers = await asyncio.gather(*(gridscan.lookup(r["kind"], r["value"], r["intent"], r["question"], f"{session}:L{i}")
+                                     for i, r in enumerate(allowed, 1)))
+    lookups = [{"ref": f"L{i}", **a} for i, a in enumerate(answers, 1)]
     result["live"] = {"mode": gridscan.mode(), "lookups": lookups, "rejected": rejected}
     timings["live"] = int((time.monotonic() - t2) * 1000)
 
@@ -99,5 +114,6 @@ async def run(payload: dict) -> dict:
         timings["draft"] = prompts["draft"]["ms"]
         result["draft"] = _check_draft(raw, {k["ref"] for k in kb["results"]}, {l["ref"] for l in live_ok})
     result["status"] = result["draft"]["status"]
+    result["usage"] = _usage(prompts)
     timings["total"] = int((time.monotonic() - t0) * 1000)
     return result

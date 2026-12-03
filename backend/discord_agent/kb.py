@@ -3,12 +3,14 @@
 With KB_DATABASE_URL set, searches the user's ParadeDB (read-only session). Otherwise searches a MOCK in-memory KB
 with an in-process BM25 and a hashed term-vector stand-in for pgvector.
 """
+import asyncio
 import logging
 import math
 import re
+import threading
 from collections import Counter
 
-from .config import kb_database_url
+from .config import KB_EMBED_MODEL, kb_database_url, kb_embed_cache, kb_min_similarity
 from .kb_mock_data import MOCK_KB
 
 logger = logging.getLogger(__name__)
@@ -16,7 +18,6 @@ RRF_K = 60
 CANDIDATES = 40
 TOP_N = 6
 MOCK_MIN_SIM = 0.08
-PG_MIN_SIM = 0.52
 _STOP = frozenset("""a about after all am an and any are as at be been but by can could did do does for from had has have how i if in
 into is it its just me my no not of on or our so some than that the their them then there these they this to too up was we were what
 when where which who why will with would you your hi hello hey please thanks thank help need get got still""".split())
@@ -98,23 +99,33 @@ class ParadeKB:
 
     def __init__(self, url):
         self.url, self.pool, self.embedder, self.error = url, None, None, ""
+        self._pool_lock = asyncio.Lock()
+        self._embed_lock = threading.Lock()
+        self._embed_failed = False
 
     async def _pool(self):
-        if self.pool is None:
-            import asyncpg
-            self.pool = await asyncpg.create_pool(self.url, min_size=1, max_size=4, command_timeout=20,
-                                                  server_settings={"default_transaction_read_only": "on"})
+        async with self._pool_lock:
+            if self.pool is None:
+                import asyncpg
+                self.pool = await asyncpg.create_pool(self.url, min_size=1, max_size=4, command_timeout=20,
+                                                      server_settings={"default_transaction_read_only": "on"})
         return self.pool
 
     def _embed(self, text):
+        """Query vector as a pgvector literal, or None when embeddings are unavailable (BM25 only)."""
         try:
+            with self._embed_lock:
+                if self.embedder is None and not self._embed_failed:
+                    from fastembed import TextEmbedding
+                    self.embedder = TextEmbedding(KB_EMBED_MODEL, **({"cache_dir": kb_embed_cache()} if kb_embed_cache() else {}))
             if self.embedder is None:
-                from fastembed import TextEmbedding
-                self.embedder = TextEmbedding("BAAI/bge-small-en-v1.5")
+                return None
             v = next(iter(self.embedder.query_embed([text])))
             return "[" + ",".join(f"{x:.6f}" for x in v) + "]"
         except Exception as e:
+            self._embed_failed = True
             self.error = f"vector disabled: {type(e).__name__}"
+            logger.warning("KB embeddings unavailable, using BM25 only: %s", e)
             return None
 
     async def search(self, query: str, instance_id: str = "") -> dict:
@@ -125,21 +136,29 @@ class ParadeKB:
                "FROM knowledge_chunks c JOIN knowledge_sources_index s ON s.id = c.source_id "
                "WHERE c.instance_id = $1 AND s.is_active = true AND {cond} ORDER BY {order} LIMIT $3")
         bm25, vec = [], []
-        async with pool.acquire() as conn:
-            if words:
+        if words:
+            async with pool.acquire() as conn:
                 bm25 = await conn.fetch(sel.format(score="paradedb.score(c.id) AS bm25",
                                                    cond="c.id @@@ paradedb.parse($2, lenient => true)",
                                                    order="paradedb.score(c.id) DESC"), instance_id, words, CANDIDATES)
-            vector = self._embed(query)
-            if vector:
-                async with conn.transaction():
-                    await conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
-                    vec = await conn.fetch(sel.format(score="1 - (c.embedding <=> $2::vector) AS similarity",
-                                                      cond="c.embedding IS NOT NULL",
-                                                      order="c.embedding <=> $2::vector"), instance_id, vector, CANDIDATES)
-                vec = [r for r in vec if r["similarity"] >= PG_MIN_SIM]
-            else:
-                warnings.append(self.error or "vector unavailable")
+        # Embedding is CPU work (and a model download the first time): keep it off the event loop.
+        vector = await asyncio.to_thread(self._embed, query)
+        if vector:
+            try:
+                async with pool.acquire() as conn:
+                    async with conn.transaction():
+                        await conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
+                        vec = await conn.fetch(sel.format(score="1 - (c.embedding <=> $2::vector) AS similarity",
+                                                          cond="c.embedding IS NOT NULL",
+                                                          order="c.embedding <=> $2::vector"), instance_id, vector, CANDIDATES)
+                vec = [r for r in vec if r["similarity"] >= kb_min_similarity()]
+            except Exception as e:
+                # A vector failure must not throw away the BM25 matches.
+                logger.warning("KB vector search failed, using BM25 only: %s", e)
+                warnings.append(f"vector search failed: {type(e).__name__}")
+                vec = []
+        else:
+            warnings.append(self.error or "vector unavailable")
         rows: dict[str, dict] = {}
         for name, ranking in (("bm25", bm25), ("similarity", vec)):
             for rank, r in enumerate(ranking, 1):

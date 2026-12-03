@@ -7,10 +7,12 @@ A standalone service. BridgeBot posts a Discord conversation to it and gets back
 - `GET /api/health`, `GET /api/samples`, `POST /api/kb/search`, `GET /api/kb/entries`, `POST /api/identifiers`, `GET /api/runs`, `GET /api/runs/{id}`
 
 ## Configuration (backend env)
-- `KB_DATABASE_URL`: the read-only ParadeDB URL. It uses BridgeBot's `knowledge_chunks` and `knowledge_sources_index` tables, BM25 via `paradedb.parse`, and pgvector with bge-small-en-v1.5 (needs `pip install fastembed`). If it's unset, the agent uses a **MOCK** in-memory KB.
-- `GRIDSCAN_AGENT_URL`, `GRIDSCAN_AGENT_TOKEN`: the GridScan API agent (`POST /api/chat`). If unset, the agent uses a **MOCK** agent.
-- `DRAFT_AGENT_ACCESS_KEY`: optional. When set, every request must include the `X-Access-Key` header.
-- `EMERGENT_LLM_KEY`: provided by the platform. The model is `claude-sonnet-5-5`.
+See `backend/.env.example` for every setting. The main ones:
+- `ANTHROPIC_API_KEY`: the one Anthropic key used for every Claude call (official `anthropic` SDK). The default model is `claude-sonnet-5-5` (`DRAFT_AGENT_MODEL` changes it; BridgeBot can override per request). Sonnet and Opus calls use the API's server-side refusal fallback.
+- `DRAFT_AGENT_ACCESS_KEY`: every request must include it as the `X-Access-Key` header. The test UI asks for it once and keeps it in the browser. If it's unset, the API is open and `/api/health` warns about it.
+- `KB_DATABASE_URL`: the read-only ParadeDB URL. It uses BridgeBot's `knowledge_chunks` and `knowledge_sources_index` tables, BM25 via `paradedb.parse`, and pgvector with bge-small-en-v1.5 (`fastembed`, in requirements). If vectors are unavailable, search falls back to BM25 only. If it's unset, the agent uses a **MOCK** in-memory KB.
+- `GRIDSCAN_AGENT_URL`, `GRIDSCAN_AGENT_TOKEN`: the GridScan API agent (`POST /api/chat`). Lookups run in parallel, each in its own session. If unset, the agent uses a **MOCK** agent.
+- `MONGO_URL`, `DB_NAME`: run history.
 
 ## BridgeBot side
-`/app/integration/discord_draft_agent_connection.py` is the client for discord-pro. It follows the same pattern as `ticket_agent_connection.py`.
+`integration/discord_draft_agent_connection.py` is the client for discord-pro. It follows the same pattern as `ticket_agent_connection.py`. See `integration/INTEGRATION.md` for the hookup.
