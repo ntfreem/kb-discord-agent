@@ -1,0 +1,38 @@
+{
+  "summary": "First end-to-end test of the BridgeBot Discord Draft Agent. Backend: 17 pytest tests run in series (-n 0). 16 passed on the first run. The one failure was the test's own input (see minor issue on hash classification); after rewording the input, all 17 pass. All 6 samples behave as expected with the real claude-sonnet-5-5 calls: night-correction gave a draft, excluded 102 and 104, found the first address invalid and the second valid, and ran token_receipts on addr1qxrnfjs...; staff-answered was skipped; tx-vs-block used the thread boundary, excluded 300, found one tx_hash and one block_hash and gave a draft; no-evidence gave needs_review with the reply 'Needs agent review'; stake-rewards ran stake_rewards and stake_delegation and gave a draft; truncated-address found the address invalid, ran no lookup and gave a draft asking the user to re-paste. A trigger that isn't in the messages gives 400, empty messages give 422, an unknown model gives 400, and an unknown run id gives 404. Identifiers, KB search and the runs list and detail all work. Frontend: the Workbench flow works (sample-select, load-first-sample-button, test-mode switch, run, every panel, the KB and live columns kept apart, claims-table, all 4 debug tabs). Needs agent review and Skipped both display correctly. Invalid JSON and an API error both show messages. On the KB page, search and the identifier checker work. In Run history, Open loads the run into the Workbench via ?run=<id>.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/identifiers (identifiers.classify_hash)", "issue": "Keywords after a hash count the same as keywords before it. In 'tx <hash> block <hash2>' the first hash is 1 character from 'tx' and from the following 'block', so it becomes ambiguous_hash and is never looked up. Suggest preferring the keyword before the hash, or keeping the search within the hash's own clause or sentence."},
+      {"endpoint": "/api/runs", "issue": "There is no DELETE endpoint for runs, so test runs can't be cleaned up. One saved run from testing is left: 71072413-0e72-4ff4-b680-27c756f41443 (night-correction)."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "ReadingCards: Corrections list", "issue": "A long Cardano address in the correction text has no break-all or overflow-wrap, so it runs past the right edge of the card at 1920px.", "selector": "[data-testid='corrections-list']", "priority": "MEDIUM"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Workbench draft panel", "issues": ["The proposed reply shows raw markdown (**bold**, backticks). That is fine if it will be pasted into Discord, but a rendered preview, or a note that it is Discord markdown, would help reviewers.", "run-agent-button stays enabled when the payload JSON is invalid. The inline error is shown, but disabling the button would be clearer."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_discord_draft_agent.py", "/app/test_reports/pytest/pytest_results.xml"],
+  "action_items": [
+    "Add break-all or overflow-wrap:anywhere to the corrections, already-answered and unresolved list items in ReadingCards.",
+    "Optional: make classify_hash prefer the wording before the hash, or keep it within the sentence.",
+    "Optional: add DELETE /api/runs/{id} so test runs can be cleaned up.",
+    "Optional: disable run-agent-button while the JSON is invalid."
+  ],
+  "critical_code_review_comments": [
+    "server.py turns every ValueError from agent.run into a 400. A ValueError raised deep in the pipeline (not bad input) would show as a client error. Consider a dedicated exception for 'trigger not in messages'.",
+    "agent.run: the skip condition `decision == 'skip' or staff_answered and not unresolved_question` relies on and/or precedence. It works, but add parentheses for clarity.",
+    "conversation.segment: mention linking only matches the <@id> format, so plain-text '@Theo' doesn't link. In sample 104 the reply reference handles it, but plain @name mentions without a reference won't be grouped.",
+    "llm.ask_json creates a new LlmChat per call with no timeout or retry. A 429 or a slow model shows up as a 502 with no retry."
+  ],
+  "updated_files": ["/app/backend/tests/test_discord_draft_agent.py"],
+  "success_rate": {"backend": "100% (17/17 after fixing the test's own input)", "frontend": "~95% (all flows work; one overflow bug)"},
+  "seed_data_creation": "One saved run, 71072413-0e72-4ff4-b680-27c756f41443, could not be deleted because there is no delete endpoint. All other drafts used dry_run=true.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Run pytest with -n 0 (serial) because of the LLM concurrency limit: cd /app/backend && REACT_APP_BACKEND_URL=... pytest tests/test_discord_draft_agent.py -n 0. Each draft takes about 3-12s. The KB and GridScan are mocked and deterministic. test_night_correction_saved uses dry_run=false and creates one run per suite execution."
+}

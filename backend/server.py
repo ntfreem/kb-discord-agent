@@ -1,127 +1,161 @@
-import asyncio
-from contextlib import suppress
-from fastapi import FastAPI, APIRouter, Query
-from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
-from pymongo import ASCENDING, DESCENDING, IndexModel
-import os
 import logging
-from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
+import os
 import uuid
 from datetime import datetime, timezone
-import boto3
+from pathlib import Path
+from typing import Any, Optional
 
-ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
+from dotenv import load_dotenv
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
+from motor.motor_asyncio import AsyncIOMotorClient
+from pydantic import BaseModel, Field
+from starlette.middleware.cors import CORSMiddleware
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
-client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+load_dotenv(Path(__file__).parent / ".env")
 
-# One entry per collection: every field a route filters, sorts or dedupes on. Add the index in the same edit as the query.
-INDEXES: dict[str, list[IndexModel]] = {
-    "status_checks": [
-        IndexModel([("id", ASCENDING)], name="id", unique=True),
-        IndexModel([("timestamp", DESCENDING)], name="timestamp_desc"),
-    ],
-}
+from discord_agent import agent, gridscan  # noqa: E402
+from discord_agent.config import DEFAULT_MODEL, MODELS, access_key, kb_database_url  # noqa: E402
+from discord_agent.conversation import TriggerNotFound  # noqa: E402
+from discord_agent.identifiers import find_identifiers  # noqa: E402
+from discord_agent.kb import get_kb  # noqa: E402
+from discord_agent.kb_mock_data import MOCK_KB  # noqa: E402
+from discord_agent.llm import LlmJsonError  # noqa: E402
+from discord_agent.samples import SAMPLES  # noqa: E402
 
-
-async def ensure_indexes() -> None:
-    for collection, models in INDEXES.items():
-        for model in models:  # one at a time so a bad spec skips only itself
-            try:
-                await db[collection].create_indexes([model])
-            except Exception as exc:  # never block boot on an index; the log line names what to fix
-                logging.getLogger(__name__).error("ensure_indexes(%s.%s): %s", collection, model.document["name"], exc)
-
-# Tigris S3-compatible client
-s3_client = boto3.client(
-    's3',
-    endpoint_url=os.environ.get('TIGRIS_ENDPOINT', 'http://localhost:8085'),
-    aws_access_key_id=os.environ.get('TIGRIS_ACCESS_KEY_ID', ''),
-    aws_secret_access_key=os.environ.get('TIGRIS_SECRET_ACCESS_KEY', ''),
-    region_name='auto',
-)
-TIGRIS_BUCKET = os.environ.get('TIGRIS_BUCKET', 'default-bucket')
-
-# Create the main app without a prefix
-app = FastAPI()
-
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
-
-
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-
-class StatusCheckCreate(BaseModel):
-    client_name: str
-
-
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
-async def root():
-    return {"message": "Hello World"}
-
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
-
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks(limit: int = Query(20, ge=1, le=100)):
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).sort("timestamp", -1).limit(limit).to_list(limit)
-
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-
-    return status_checks
-
-# Include the router in the main app
-app.include_router(api_router)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
-@app.on_event("startup")
-async def start_index_build():
-    app.state.index_task = asyncio.create_task(ensure_indexes())  # background: a big index build must not block boot
+client = AsyncIOMotorClient(os.environ["MONGO_URL"])
+db = client[os.environ["DB_NAME"]]
+
+
+def check_key(x_access_key: Optional[str] = Header(default=None)):
+    key = access_key()
+    if key and x_access_key != key:
+        raise HTTPException(401, "Invalid or missing X-Access-Key")
+
+
+app = FastAPI(title="BridgeBot Discord Draft Agent")
+api = APIRouter(prefix="/api", dependencies=[Depends(check_key)])
+
+
+class DraftRequest(BaseModel):
+    instance_id: str = "demo"
+    guild_id: Optional[str] = None
+    channel_id: Optional[str] = None
+    channel_name: Optional[str] = None
+    trigger_message_id: str
+    messages: list[dict[str, Any]] = Field(min_length=1)
+    model: Optional[str] = None
+    dry_run: bool = False
+
+
+class Run(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    status: str
+    model: str
+    trigger_preview: str = ""
+    request: dict
+    result: Optional[dict] = None
+    error: str = ""
+
+    def to_mongo(self) -> dict:
+        return self.model_dump()
+
+    @classmethod
+    def from_mongo(cls, doc: dict) -> "Run":
+        doc = {k: v for k, v in doc.items() if k != "_id"}
+        return cls(**doc)
+
+
+@api.get("/health")
+async def health():
+    return {"ok": True, "default_model": DEFAULT_MODEL, "models": MODELS, "kb": await get_kb().status(),
+            "gridscan": await gridscan.health(), "llm_key_configured": bool(os.environ.get("EMERGENT_LLM_KEY")),
+            "kb_url_configured": bool(kb_database_url()), "access_key_required": bool(access_key())}
+
+
+@api.get("/samples")
+async def samples():
+    return {"samples": SAMPLES}
+
+
+@api.post("/draft")
+async def draft(req: DraftRequest):
+    payload = req.model_dump()
+    model = req.model or DEFAULT_MODEL
+    if model not in MODELS:
+        raise HTTPException(400, f"Unknown model {model}")
+    run = Run(status="error", model=model, request=payload)
+    try:
+        result = await agent.run(payload)
+        run.status, run.result = result["status"], result
+        run.trigger_preview = result["trigger"]["content"][:160]
+    except TriggerNotFound as e:
+        raise HTTPException(400, str(e))
+    except LlmJsonError as e:
+        run.error = str(e)
+        if not req.dry_run:
+            await db.draft_runs.insert_one(run.to_mongo())
+        raise HTTPException(424, str(e))
+    except Exception as e:
+        logger.exception("draft failed")
+        run.error = f"{type(e).__name__}: {str(e)[:300]}"
+        if not req.dry_run:
+            await db.draft_runs.insert_one(run.to_mongo())
+        raise HTTPException(502, run.error)
+    if not req.dry_run:
+        await db.draft_runs.insert_one(run.to_mongo())
+    return {**run.result, "run_id": run.id, "saved": not req.dry_run, "created_at": run.created_at}
+
+
+@api.get("/runs")
+async def runs():
+    docs = await db.draft_runs.find({}, {"result": 0}).sort("created_at", -1).to_list(200)
+    return {"runs": [Run.from_mongo(d).model_dump(exclude={"request", "result"}) for d in docs]}
+
+
+@api.get("/runs/{run_id}")
+async def get_run(run_id: str):
+    doc = await db.draft_runs.find_one({"id": run_id})
+    if not doc:
+        raise HTTPException(404, "Run not found")
+    return Run.from_mongo(doc).model_dump()
+
+
+class SearchRequest(BaseModel):
+    query: str
+    instance_id: str = "demo"
+
+
+@api.post("/kb/search")
+async def kb_search(req: SearchRequest):
+    try:
+        return await get_kb().search(req.query, req.instance_id)
+    except Exception as e:
+        raise HTTPException(502, f"KB search failed: {type(e).__name__}: {str(e)[:200]}")
+
+
+@api.get("/kb/entries")
+async def kb_entries():
+    return {"mode": get_kb().mode, "entries": MOCK_KB if get_kb().mode == "mock" else []}
+
+
+class TextRequest(BaseModel):
+    text: str
+
+
+@api.post("/identifiers")
+async def check_identifiers(req: TextRequest):
+    return {"identifiers": find_identifiers(req.text)}
+
+
+app.include_router(api)
+app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
+                   allow_methods=["*"], allow_headers=["*"])
+
 
 @app.on_event("shutdown")
-async def shutdown_db_client():
-    app.state.index_task.cancel()  # stop a build still running before its client closes
-    with suppress(asyncio.CancelledError):
-        await app.state.index_task
+async def shutdown():
     client.close()
