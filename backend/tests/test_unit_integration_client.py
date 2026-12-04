@@ -267,3 +267,39 @@ def test_newer_messages_lists_what_came_after():
                    msg(3, "also this?", ch, author_id=7), msg(4, "bot", ch, author_id=9, bot=True)]
     out = asyncio.run(dc.newer_messages(ch, "1", "support team"))
     assert [(m["id"], m["role"]) for m in out] == [("2", "staff"), ("3", "user"), ("4", "bot")]
+
+
+@pytest.mark.parametrize("text", ["hi", "Hello", "hello?", "heelo", "heel are you there", "Hey guys", "gm all",
+                                  "Hello is anyone here", "anyone here?", "are you there", "hiii", "good morning",
+                                  "<@123> hello", "\N{WAVING HAND SIGN}"])
+def test_is_greeting(text):
+    assert dc.is_greeting(text)
+
+
+@pytest.mark.parametrize("text", ["I claimed my NIGHT tokens but they don't show", "hi, where are my tokens?",
+                                  "hello can someone help me stake", "thanks", "ok", "", "what the hell happened to my tx",
+                                  "is the explorer down"])
+def test_is_not_greeting(text):
+    assert not dc.is_greeting(text)
+
+
+def test_greeting_response():
+    from datetime import timedelta as td
+    now = datetime(2026, 12, 4, 18, 0, tzinfo=timezone.utc)
+    assert dc.greeting_response(now, None, None, False) == "wave"                  # first greeting: 👋
+    assert dc.greeting_response(now, now - td(minutes=3), None, False) == "reply"  # another greeting: how can I help
+    assert dc.greeting_response(now, now - td(minutes=20), None, False) == "wave"  # a while later: a fresh start
+    assert dc.greeting_response(now, now - td(minutes=1), now - td(minutes=2), False) == "wave"  # replied just now
+    assert dc.greeting_response(now, now - td(minutes=1), now - td(minutes=6), False) == "reply"
+    assert dc.greeting_response(now, now - td(minutes=1), None, True) == "wave"    # question waiting: 👀 is on it
+    assert dc.greeting_reply("Mira") == "Hi Mira! \N{WAVING HAND SIGN} How can I help?"
+
+
+def test_store_has_pending():
+    async def go():
+        st = _store()
+        await st.save("inst", _result("1", author_id="7"))
+        assert await st.has_pending("inst", "10", "7") and not await st.has_pending("inst", "10", "8")
+        await st.dismiss("inst", "inst:1", "ana")
+        assert not await st.has_pending("inst", "10", "7")
+    asyncio.run(go())
