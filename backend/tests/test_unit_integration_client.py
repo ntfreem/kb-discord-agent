@@ -15,7 +15,11 @@ class FakeChannel:
     def __init__(self, id, history=(), parent_id=None, name="support"):
         self.id, self.parent_id, self.name, self._history = id, parent_id, name, list(history)
 
-    async def history(self, limit, before):
+    async def history(self, limit, before=None, after=None, oldest_first=None):
+        if after is not None:
+            for m in [m for m in self._history if m.id > after.id][:limit]:
+                yield m
+            return
         for m in reversed([m for m in self._history if m.id < before.id][-limit:]):
             yield m
 
@@ -228,3 +232,29 @@ def test_store_dismiss_restore_staff_reply_and_regenerate():
         assert r["draft_reply"] == "Better reply" and "staff answered" in r["regenerate_note"]
         assert dc.detail_view(r)["id"] == "inst:1"
     asyncio.run(go())
+
+
+def test_store_retarget_moves_the_draft_even_on_skip():
+    async def go():
+        st = _store()
+        await st.save("inst", _result("1"), jump_url="https://discord.com/channels/5/10/1")
+        await st.note_staff_reply("inst", "10")
+        r = await st.replace_result("inst", "inst:1", _result("4", reply="About your new question"), retarget=True,
+                                    jump_url="https://discord.com/channels/5/10/4")
+        assert r["trigger"]["id"] == "4" and r["draft_reply"] == "About your new question"
+        assert r["jump_url"].endswith("/4") and r["staff_replied_at"] is None and r["regenerate_note"] == ""
+        skip = {**_result("6"), "status": "skipped", "draft": {"status": "skipped", "reply": "", "reason": "just a greeting"}}
+        r = await st.replace_result("inst", "inst:1", skip, retarget=True)
+        assert r["trigger"]["id"] == "6" and r["draft_reply"] == "" and "just a greeting" in r["regenerate_note"]
+        await st.dismiss("inst", "inst:1", "ana")
+        r = await st.replace_result("inst", "inst:1", _result("7"), retarget=True)
+        assert r["trigger"]["id"] == "6"  # only pending drafts change
+    asyncio.run(go())
+
+
+def test_newer_messages_lists_what_came_after():
+    ch = FakeChannel(10)
+    ch._history = [msg(1, "q", ch, author_id=7), msg(2, "on it", ch, author_id=8, roles=["Support Team"]),
+                   msg(3, "also this?", ch, author_id=7), msg(4, "bot", ch, author_id=9, bot=True)]
+    out = asyncio.run(dc.newer_messages(ch, "1", "support team"))
+    assert [(m["id"], m["role"]) for m in out] == [("2", "staff"), ("3", "user"), ("4", "bot")]
