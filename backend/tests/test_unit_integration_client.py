@@ -51,6 +51,12 @@ def test_should_draft_rules():
     assert dc.should_draft(msg(1, "help?", other), {**CFG, "monitored_channel_ids": []}, is_staff=False)  # none listed = all
 
 
+
+def test_hold_replies_needs_drafting_on():
+    assert dc.hold_replies({**CFG, dc.HOLD_FIELD: True})
+    assert not dc.hold_replies(CFG)
+    assert not dc.hold_replies({**CFG, dc.ENABLED_FIELD: False, dc.HOLD_FIELD: True})
+
 def test_build_payload_order_staff_and_thread():
     thread = FakeChannel(11, parent_id=10)
     a = msg(1, "first", thread, author_id=7)

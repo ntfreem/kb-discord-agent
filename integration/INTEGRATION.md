@@ -66,6 +66,7 @@ switch for `draft_agent_enabled`.
     draft_agent_enabled: Optional[bool] = None           # off unless true
     draft_agent_channel_ids: Optional[List[str]] = None  # watched channels; empty = monitored_channel_ids (or all)
     draft_agent_model: Optional[str] = None              # optional model override
+    draft_agent_hold_replies: Optional[bool] = None      # bot doesn't auto-reply to drafted messages
 ```
 
 **d. Hook `on_message`.** Next to `_handoff_channels`:
@@ -84,6 +85,8 @@ In `on_message`, right before the human-takeover block (`if is_staff and not is_
                                             guild_id=str(trigger.guild.id) if trigger.guild else None,
                                             jump_url=getattr(trigger, "jump_url", "") or "")
                 _draft_dispatcher.submit(message, instance_id, live_cfg, _save_draft)
+                if draftagent.hold_replies(live_cfg):
+                    return  # staff review first: no automatic bot reply
             elif is_staff and not is_dm and live_cfg.get(draftagent.ENABLED_FIELD):
                 await _draft_store.note_staff_reply(instance_id, channel_id)  # flags pending drafts there
 ```
@@ -114,8 +117,9 @@ conversation, AI summary, sources, and an editable reply with Post, Regenerate a
 
 ### Bot replies and drafts in the same channel
 
-If BridgeBot also answers automatically in a watched channel, both happen: the bot replies, and a
-draft waits for review. To use drafts only, watch channels the bot doesn't reply in
+With **Hold bot replies for review** on (`draft_agent_hold_replies`), the bot doesn't auto-reply to
+messages it sends for drafting; members get only the reviewed reply. With it off, both happen: the bot
+replies, and a draft waits for review. To use drafts only, watch channels the bot doesn't reply in
 (`draft_agent_channel_ids`), or set the bot to `mention_only` or `passive_mode` there.
 
 ## 4. What BridgeBot gets back
