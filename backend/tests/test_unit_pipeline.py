@@ -206,3 +206,24 @@ def test_api_health_warnings(api, monkeypatch):
     assert d["llm_key_configured"] is False
     assert any("ANTHROPIC_API_KEY" in w for w in d["warnings"]) and any("DRAFT_AGENT_ACCESS_KEY" in w for w in d["warnings"])
     json.dumps(d)
+
+
+# ---------- live GridScan client ----------
+
+@pytest.mark.parametrize("chat_status", [200, 500])
+def test_gridscan_lookup_deletes_its_session(monkeypatch, chat_status):
+    import httpx
+    seen = []
+
+    def handler(request):
+        seen.append((request.method, request.url.path))
+        if request.method == "POST":
+            return httpx.Response(chat_status, json={"reply": "1 ADA", "tool_calls": [], "session_id": "s", "tokens_used": {}})
+        return httpx.Response(200, json={"ok": True})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(gridscan.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(gridscan, "gridscan_url", lambda: "http://gs")
+    out = asyncio.run(gridscan.lookup("payment_address", ADDR_A, "address_balance", "balance?", "bridgebot:i:c:1:L1"))
+    assert out["ok"] is (chat_status == 200)
+    assert seen == [("POST", "/api/chat"), ("DELETE", "/api/sessions/bridgebot:i:c:1:L1")]
