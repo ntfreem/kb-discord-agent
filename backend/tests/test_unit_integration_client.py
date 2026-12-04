@@ -61,6 +61,15 @@ def test_hold_replies_needs_drafting_on():
     assert not dc.hold_replies(CFG)
     assert not dc.hold_replies({**CFG, dc.ENABLED_FIELD: False, dc.HOLD_FIELD: True})
 
+
+def test_answer_after_skip_only_for_held_skips():
+    held = {**CFG, dc.HOLD_FIELD: True}
+    greeting = {"status": "skipped", "analysis": {"decision": "skip", "staff_answered": False}}
+    assert dc.answer_after_skip(greeting, held)
+    assert not dc.answer_after_skip(greeting, CFG)  # not held: the bot already replied
+    assert not dc.answer_after_skip({"status": "skipped", "analysis": {"staff_answered": True}}, held)
+    assert not dc.answer_after_skip({"status": "draft"}, held)
+
 def test_build_payload_order_staff_and_thread():
     thread = FakeChannel(11, parent_id=10)
     a = msg(1, "first", thread, author_id=7)
