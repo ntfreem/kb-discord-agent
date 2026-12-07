@@ -15,7 +15,11 @@ class FakeChannel:
     def __init__(self, id, history=(), parent_id=None, name="support"):
         self.id, self.parent_id, self.name, self._history = id, parent_id, name, list(history)
 
-    async def history(self, limit, before):
+    async def history(self, limit, before=None, after=None, oldest_first=None):
+        if after is not None:
+            for m in [m for m in self._history if m.id > after.id][:limit]:
+                yield m
+            return
         for m in reversed([m for m in self._history if m.id < before.id][-limit:]):
             yield m
 
@@ -56,6 +60,15 @@ def test_hold_replies_needs_drafting_on():
     assert dc.hold_replies({**CFG, dc.HOLD_FIELD: True})
     assert not dc.hold_replies(CFG)
     assert not dc.hold_replies({**CFG, dc.ENABLED_FIELD: False, dc.HOLD_FIELD: True})
+
+
+def test_answer_after_skip_only_for_held_skips():
+    held = {**CFG, dc.HOLD_FIELD: True}
+    greeting = {"status": "skipped", "analysis": {"decision": "skip", "staff_answered": False}}
+    assert dc.answer_after_skip(greeting, held)
+    assert not dc.answer_after_skip(greeting, CFG)  # not held: the bot already replied
+    assert not dc.answer_after_skip({"status": "skipped", "analysis": {"staff_answered": True}}, held)
+    assert not dc.answer_after_skip({"status": "draft"}, held)
 
 def test_build_payload_order_staff_and_thread():
     thread = FakeChannel(11, parent_id=10)
@@ -227,4 +240,66 @@ def test_store_dismiss_restore_staff_reply_and_regenerate():
         r = await st.replace_result("inst", "inst:1", {"status": "skipped", "draft": {"reason": "staff answered"}})
         assert r["draft_reply"] == "Better reply" and "staff answered" in r["regenerate_note"]
         assert dc.detail_view(r)["id"] == "inst:1"
+    asyncio.run(go())
+
+
+def test_store_retarget_moves_the_draft_even_on_skip():
+    async def go():
+        st = _store()
+        await st.save("inst", _result("1"), jump_url="https://discord.com/channels/5/10/1")
+        await st.note_staff_reply("inst", "10")
+        r = await st.replace_result("inst", "inst:1", _result("4", reply="About your new question"), retarget=True,
+                                    jump_url="https://discord.com/channels/5/10/4")
+        assert r["trigger"]["id"] == "4" and r["draft_reply"] == "About your new question"
+        assert r["jump_url"].endswith("/4") and r["staff_replied_at"] is None and r["regenerate_note"] == ""
+        skip = {**_result("6"), "status": "skipped", "draft": {"status": "skipped", "reply": "", "reason": "just a greeting"}}
+        r = await st.replace_result("inst", "inst:1", skip, retarget=True)
+        assert r["trigger"]["id"] == "6" and r["draft_reply"] == "" and "just a greeting" in r["regenerate_note"]
+        await st.dismiss("inst", "inst:1", "ana")
+        r = await st.replace_result("inst", "inst:1", _result("7"), retarget=True)
+        assert r["trigger"]["id"] == "6"  # only pending drafts change
+    asyncio.run(go())
+
+
+def test_newer_messages_lists_what_came_after():
+    ch = FakeChannel(10)
+    ch._history = [msg(1, "q", ch, author_id=7), msg(2, "on it", ch, author_id=8, roles=["Support Team"]),
+                   msg(3, "also this?", ch, author_id=7), msg(4, "bot", ch, author_id=9, bot=True)]
+    out = asyncio.run(dc.newer_messages(ch, "1", "support team"))
+    assert [(m["id"], m["role"]) for m in out] == [("2", "staff"), ("3", "user"), ("4", "bot")]
+
+
+@pytest.mark.parametrize("text", ["hi", "Hello", "hello?", "heelo", "heel are you there", "Hey guys", "gm all",
+                                  "Hello is anyone here", "anyone here?", "are you there", "hiii", "good morning",
+                                  "<@123> hello", "\N{WAVING HAND SIGN}"])
+def test_is_greeting(text):
+    assert dc.is_greeting(text)
+
+
+@pytest.mark.parametrize("text", ["I claimed my NIGHT tokens but they don't show", "hi, where are my tokens?",
+                                  "hello can someone help me stake", "thanks", "ok", "", "what the hell happened to my tx",
+                                  "is the explorer down"])
+def test_is_not_greeting(text):
+    assert not dc.is_greeting(text)
+
+
+def test_greeting_response():
+    from datetime import timedelta as td
+    now = datetime(2026, 12, 4, 18, 0, tzinfo=timezone.utc)
+    assert dc.greeting_response(now, None, None, False) == "wave"                  # first greeting: 👋
+    assert dc.greeting_response(now, now - td(minutes=3), None, False) == "reply"  # another greeting: how can I help
+    assert dc.greeting_response(now, now - td(minutes=20), None, False) == "wave"  # a while later: a fresh start
+    assert dc.greeting_response(now, now - td(minutes=1), now - td(minutes=2), False) == "wave"  # replied just now
+    assert dc.greeting_response(now, now - td(minutes=1), now - td(minutes=6), False) == "reply"
+    assert dc.greeting_response(now, now - td(minutes=1), None, True) == "wave"    # question waiting: 👀 is on it
+    assert dc.greeting_reply("Mira") == "Hi Mira! \N{WAVING HAND SIGN} How can I help?"
+
+
+def test_store_has_pending():
+    async def go():
+        st = _store()
+        await st.save("inst", _result("1", author_id="7"))
+        assert await st.has_pending("inst", "10", "7") and not await st.has_pending("inst", "10", "8")
+        await st.dismiss("inst", "inst:1", "ana")
+        assert not await st.has_pending("inst", "10", "7")
     asyncio.run(go())
