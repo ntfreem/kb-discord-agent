@@ -15,7 +15,7 @@ from starlette.middleware.cors import CORSMiddleware
 
 load_dotenv(Path(__file__).parent / ".env")
 
-from discord_agent import agent, gridscan  # noqa: E402
+from discord_agent import agent, gridscan, llm  # noqa: E402
 from discord_agent.config import MODELS, access_key, anthropic_api_key, default_model, kb_database_url  # noqa: E402
 from discord_agent.conversation import TriggerNotFound  # noqa: E402
 from discord_agent.identifiers import find_identifiers  # noqa: E402
@@ -71,6 +71,8 @@ class DraftRequest(BaseModel):
     messages: list[dict[str, Any]] = Field(min_length=1)
     model: Optional[str] = None
     dry_run: bool = False
+    # The caller's Anthropic key for this run (BridgeBot's Discord key); else ANTHROPIC_API_KEY. Never stored.
+    api_key: Optional[str] = Field(default=None, repr=False)
 
 
 class Run(BaseModel):
@@ -110,10 +112,12 @@ async def draft(req: DraftRequest):
     model = req.model or default_model()
     if model not in MODELS:
         raise HTTPException(400, f"Unknown model {model}")
-    payload = {**req.model_dump(), "model": model}
+    payload = {**req.model_dump(exclude={"api_key"}), "model": model}
     run = Run(status="error", model=model, request=payload)
+    token = llm.request_api_key.set((req.api_key or "").strip())
     try:
         result = await agent.run(payload)
+        result["key_source"] = llm.key_source()
         run.status, run.result = result["status"], result
         run.trigger_preview = result["trigger"]["content"][:160]
     except TriggerNotFound as e:
@@ -129,6 +133,8 @@ async def draft(req: DraftRequest):
         if not req.dry_run:
             await db.draft_runs.insert_one(run.to_mongo())
         raise HTTPException(502, run.error)
+    finally:
+        llm.request_api_key.reset(token)
     if not req.dry_run:
         await db.draft_runs.insert_one(run.to_mongo())
     return {**run.result, "run_id": run.id, "saved": not req.dry_run, "created_at": run.created_at}

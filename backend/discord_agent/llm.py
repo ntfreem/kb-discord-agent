@@ -1,4 +1,9 @@
-"""Claude calls through the official Anthropic SDK, with one operator key (ANTHROPIC_API_KEY)."""
+"""Claude calls through the official Anthropic SDK.
+
+The key is the operator's (ANTHROPIC_API_KEY), unless the request that started the run sent its own
+(BridgeBot's Discord key): request_api_key holds it for that run only. Keys are never logged or stored.
+"""
+import contextvars
 import json
 import re
 import time
@@ -19,14 +24,27 @@ class LlmJsonError(Exception):
 
 
 _client = None
+# The key sent with the current /api/draft request, if any. A ContextVar, so concurrent runs don't mix keys.
+request_api_key: contextvars.ContextVar[str] = contextvars.ContextVar("request_api_key", default="")
+_request_clients: dict = {}  # one client per request key, reused across runs
 
 
 def client() -> anthropic.AsyncAnthropic:
     global _client
+    key = request_api_key.get()
+    if key:
+        if key not in _request_clients:
+            _request_clients[key] = anthropic.AsyncAnthropic(api_key=key, timeout=llm_timeout(), max_retries=2)
+        return _request_clients[key]
     if _client is None:
         # With ANTHROPIC_API_KEY unset the SDK falls back to its other credential sources.
         _client = anthropic.AsyncAnthropic(api_key=anthropic_api_key() or None, timeout=llm_timeout(), max_retries=2)
     return _client
+
+
+def key_source() -> str:
+    """Which key the current run uses: "request" (sent by the caller) or "operator" (ANTHROPIC_API_KEY)."""
+    return "request" if request_api_key.get() else "operator"
 
 
 def _parse(text: str) -> dict:
